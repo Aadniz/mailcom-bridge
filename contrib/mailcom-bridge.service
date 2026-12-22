@@ -1,0 +1,13 @@
+[Unit]
+Description=mail.com bridge for mail clients (IMAP and SMTP)
+
+[Service]
+Type=simple
+ExecStart=/path/to/mailcom-bridge serve
+Restart=on-failure
+RestartSec=30s
+NoNewPrivileges=yes
+UMask=0077
+
+[Install]
+WantedBy=default.target
