@@ -16,11 +16,18 @@ use axum::routing::{get, post};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use mailcom_bridge::api::{Client, Endpoints};
+use mailcom_bridge::two_factor::SetupKey;
 use serde_json::{Value, json};
 use url::Url;
 
 pub const USER: &str = "someone@example.com";
 pub const PASSWORD: &str = "p&ss=wörd";
+/// Codes change quickly, so that tests need not wait long for the next one.
+pub const CODE_PERIOD: u64 = 2;
+
+pub fn setup_key(secret: &str) -> String {
+    format!("otpauth://totp/x?secret={secret}&period={CODE_PERIOD}")
+}
 
 #[derive(Default, Clone)]
 pub struct FakeMail {
@@ -39,6 +46,11 @@ pub struct Behaviour {
     pub form_action: Option<String>,
     pub after_login: Option<Html<String>>,
     pub login_redirect: Option<StatusCode>,
+    /// Ask for a code made with this key after the password.
+    pub two_factor: Option<String>,
+    /// Where a wrong code leads, instead of back to the question.
+    pub wrong_code: Option<String>,
+    pub code_action: Option<String>,
     pub needs_landing: bool,
     pub needs_origin: bool,
     pub never_lands: bool,
@@ -61,6 +73,8 @@ pub struct Behaviour {
     pub list_delay: Duration,
     // What the server has seen so far.
     pub logins: u32,
+    /// All two-factor codes received.
+    pub codes: Vec<String>,
     pub tokens: u32,
     pub raw_downloads: Vec<String>,
     pub folder_requests: u32,
@@ -95,6 +109,8 @@ pub async fn start() -> (Shared, Endpoints) {
     let app = Router::new()
         .route("/", get(home))
         .route("/login", post(login).get(interim))
+        .route("/code", get(ask_for_code))
+        .route("/login/totp", post(code))
         .route("/halogin", get(halogin))
         .route("/logout", get(|| async { "logged out" }))
         .route("/list.js", get(config))
@@ -188,7 +204,43 @@ async fn login(State(state): State<Shared>, Form(form): Form<HashMap<String, Str
     if let Some(page) = s.after_login.clone() {
         return page.into_response();
     }
+    if s.two_factor.is_some() {
+        return see_other("/code?secret=1");
+    }
     see_other("/login?ott=once")
+}
+
+async fn ask_for_code(State(state): State<Shared>) -> Html<String> {
+    let action = state.lock().unwrap().code_action.clone();
+    let action = action.unwrap_or("/login/totp".into());
+    Html(format!(
+        r#"<h1>Two-factor authentication</h1><form action="/search"><input name="q"></form>
+        <form action="{action}" method="post"><input type="hidden" name="csrf" value="c&amp;d">
+        <input type="text" name="totp" maxlength="6"><button name="next" value="1">Next</button></form>"#
+    ))
+}
+
+/// Accepts each code once, during its own period and the one after it.
+async fn code(
+    State(state): State<Shared>,
+    headers: HeaderMap,
+    Form(form): Form<HashMap<String, String>>,
+) -> Response {
+    let mut s = state.lock().unwrap();
+    assert_eq!((form["csrf"].as_str(), form["next"].as_str()), ("c&d", "1"));
+    assert_eq!(headers[header::ORIGIN], s.base.as_str());
+    assert_eq!(headers[header::REFERER], format!("{}/", s.base).as_str());
+    let key = SetupKey::parse(s.two_factor.as_ref().unwrap()).unwrap();
+    let now = std::time::UNIX_EPOCH.elapsed().unwrap().as_secs();
+    let code = form["totp"].clone();
+    let right = [now, now - CODE_PERIOD].map(|time| key.code(time).0);
+    let accepted = right.contains(&code) && !s.codes.contains(&code);
+    s.codes.push(code);
+    match &s.wrong_code {
+        _ if accepted => see_other("/login?ott=once"),
+        Some(elsewhere) => see_other(elsewhere),
+        None => see_other("/code"),
+    }
 }
 
 async fn interim(Query(query): Query<HashMap<String, String>>) -> Html<String> {

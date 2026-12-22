@@ -5,6 +5,10 @@ use std::time::Duration;
 pub enum ApiError {
     #[error("mail.com rejected the email address or password")]
     BadCredentials,
+    #[error("mail.com asks for a two-factor code, but no setup key is stored")]
+    CodeNeeded,
+    #[error("mail.com rejected the two-factor code; is the clock of this computer right?")]
+    CodeRejected,
     #[error("mail.com did not complete the login: {0}")]
     LoginBlocked(String),
     #[error("not logging in again yet, the last login was too recent")]
@@ -23,6 +27,18 @@ pub enum ApiError {
     ForbiddenHost(String),
     #[error("network error: {0}")]
     Network(reqwest::Error),
+}
+
+impl ApiError {
+    /// A copy of the error, if trying again cannot help until the user does something.
+    pub fn final_copy(&self) -> Option<Self> {
+        match self {
+            Self::BadCredentials => Some(Self::BadCredentials),
+            Self::CodeNeeded => Some(Self::CodeNeeded),
+            Self::CodeRejected => Some(Self::CodeRejected),
+            _ => None,
+        }
+    }
 }
 
 /// Sending the same mail twice is worse than having to look whether it was sent,

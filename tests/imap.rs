@@ -768,7 +768,7 @@ async fn works_with_python_imaplib() {
 
 /// Roughly the size of a real mailbox. Run with `cargo test --release -- --ignored`.
 #[tokio::test]
-#[ignore = "takes several seconds"]
+#[ignore = "takes several seconds, and far longer without --release"]
 async fn handles_a_large_mailbox() {
     let s = setup(
         (0..4500)

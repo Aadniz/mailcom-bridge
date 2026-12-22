@@ -1,16 +1,22 @@
 //! Logs in through mail.com's normal login form.
 
 use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use reqwest::Response;
 use reqwest::cookie::{CookieStore, Jar};
-use reqwest::header::LOCATION;
+use reqwest::header::{LOCATION, ORIGIN, REFERER};
 use tracing::debug;
 use url::Url;
 
 use super::{ApiError, Endpoints, Result, page, success};
+use crate::credentials::Secrets;
+use crate::two_factor::SetupKey;
 
 const MAX_HOPS: usize = 12;
+/// A code may have expired on its way, or have been used just before. The one after
+/// it has neither problem, so if that is rejected too, more will not help.
+const MAX_CODES: usize = 2;
 
 pub(super) struct Session {
     pub http: reqwest::Client,
@@ -42,7 +48,7 @@ impl Session {
     }
 }
 
-pub(super) async fn log_in(ep: &Endpoints, username: &str, password: &str) -> Result<Session> {
+pub(super) async fn log_in(ep: &Endpoints, username: &str, secrets: &Secrets) -> Result<Session> {
     let cookies = Arc::new(Jar::default());
     let http = ep.http_client(cookies.clone())?;
     let (home, html) = open_home(ep, &http).await?;
@@ -53,7 +59,8 @@ pub(super) async fn log_in(ep: &Endpoints, username: &str, password: &str) -> Re
 
     let mut fields = form.hidden;
     fields.push(("username".into(), username.into()));
-    fields.push(("password".into(), password.into()));
+    fields.push(("password".into(), secrets.password.clone()));
+    let mut codes = Codes::new(secrets.setup_key.as_ref());
     let mut url = action.clone();
     let mut answer = http.post(action).form(&fields).send().await?;
 
@@ -68,6 +75,23 @@ pub(super) async fn log_in(ep: &Endpoints, username: &str, password: &str) -> Re
             Some(next) => next,
             None => {
                 let html = success(answer, "logging in")?.text().await?;
+                if let Some(form) = page::code_form(&html) {
+                    let action = url.join(&form.action).map_err(|_| bad_address())?;
+                    ep.check(&action)?;
+                    let mut fields = form.fields;
+                    fields.push((form.code_field, codes.next().await?));
+                    // What browsers send along with a form.
+                    let origin = url.origin().ascii_serialization();
+                    answer = http
+                        .post(action.clone())
+                        .header(REFERER, format!("{origin}/"))
+                        .header(ORIGIN, origin)
+                        .form(&fields)
+                        .send()
+                        .await?;
+                    url = action;
+                    continue;
+                }
                 let Some(next) = page::redirect_url(&html) else {
                     return Err(ApiError::LoginBlocked(describe(&url, &html)));
                 };
@@ -84,6 +108,7 @@ pub(super) async fn log_in(ep: &Endpoints, username: &str, password: &str) -> Re
         };
         if next.path() == "/logout" {
             return Err(match param("ls").as_deref() {
+                Some("wd") if codes.used > 0 => ApiError::CodeRejected,
                 Some("wd") => ApiError::BadCredentials,
                 _ => ApiError::LoginBlocked("mail.com reported a technical error".into()),
             });
@@ -103,6 +128,42 @@ pub(super) async fn log_in(ep: &Endpoints, username: &str, password: &str) -> Re
         url = next;
     }
     Err(ApiError::LoginBlocked("too many redirects".into()))
+}
+
+/// Hands out codes for one login, each of them once.
+struct Codes<'a> {
+    key: Option<&'a SetupKey>,
+    used: usize,
+    /// When the code after the last one starts.
+    next: u64,
+}
+
+impl<'a> Codes<'a> {
+    fn new(key: Option<&'a SetupKey>) -> Self {
+        Self {
+            key,
+            used: 0,
+            next: 0,
+        }
+    }
+
+    async fn next(&mut self) -> Result<String> {
+        let key = self.key.ok_or(ApiError::CodeNeeded)?;
+        if self.used == MAX_CODES {
+            return Err(ApiError::CodeRejected);
+        }
+        let since_1970 = || SystemTime::now().duration_since(UNIX_EPOCH);
+        let now = || since_1970().map_err(|_| ApiError::CodeRejected);
+        let wait = Duration::from_secs(self.next).saturating_sub(now()?);
+        if self.used > 0 {
+            debug!("login: the code was not accepted, waiting for the next one");
+        }
+        tokio::time::sleep(wait).await;
+        let (code, next) = key.code(now()?.as_secs());
+        self.used += 1;
+        self.next = next;
+        Ok(code)
+    }
 }
 
 /// The home page may first redirect to a regional edition.
@@ -141,13 +202,37 @@ fn host(url: &Url) -> &str {
 
 /// Says where the login stopped, without the query string, which holds secrets.
 fn describe(url: &Url, html: &str) -> String {
+    debug!("login: the page has {}", page::outline(html));
+    // Happens when mail.com does not want this login, whatever the reason. The words
+    // on such a page say nothing about the login, so do not guess from them.
+    if host(url).starts_with("support.") {
+        return "it opened its help pages instead of the mailbox".into();
+    }
     let html = html.to_ascii_lowercase();
     let hint = if html.contains("captcha") {
         " (it asks for a captcha)"
     } else if html.contains("two-factor") || html.contains("verification code") {
-        " (it asks for a second factor)"
+        " (the page mentions two-factor authentication, but has no form that we know)"
     } else {
         ""
     };
     format!("stopped at {}{}{hint}", host(url), url.path())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn says_where_the_login_stopped_without_guessing_or_secrets() {
+        let help = "<title>Log in at mail.com</title><a>Two-factor authentication</a> captcha";
+        let describe = |url: &str, html| describe(&Url::parse(url).unwrap(), html);
+        assert_eq!(
+            describe("https://support.mail.com/account/login/index.html", help),
+            "it opened its help pages instead of the mailbox"
+        );
+        let text = describe("https://auth.mail.com/step?token=abc", "<p>Two-Factor</p>");
+        assert!(text.starts_with("stopped at auth.mail.com/step (the page mentions two-factor"));
+        assert!(!text.contains("abc"));
+    }
 }

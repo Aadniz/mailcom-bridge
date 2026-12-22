@@ -61,13 +61,13 @@ impl Bridge {
     /// Checks the bridge password. The first time it is right, syncing starts,
     /// because only then can the mail.com password be decrypted.
     pub fn unlock(&self, bridge_password: &str) -> bool {
-        let Some(password) = self.auth.unlock(bridge_password) else {
+        let Some(secrets) = self.auth.unlock(bridge_password) else {
             return false;
         };
         let mut current = self.syncer.lock().unwrap_or_else(|e| e.into_inner());
         if current.is_none() {
             info!("starting to sync");
-            let client = Client::new(self.endpoints.clone(), self.auth.username.clone(), password);
+            let client = Client::new(self.endpoints.clone(), self.auth.username.clone(), secrets);
             let syncer = Arc::new(Syncer {
                 client,
                 store: self.store.clone(),

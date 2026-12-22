@@ -26,6 +26,8 @@ pub use error::{ApiError, SendError};
 use login::Session;
 pub use model::{Attachment, Folder, Mail, MailPage, Original, Outgoing, OutgoingHeader};
 
+use crate::credentials::Secrets;
+
 type Result<T> = std::result::Result<T, ApiError>;
 
 /// Deliberately generic: says what this is without naming the user or project.
@@ -184,13 +186,14 @@ struct State {
     session: Option<Session>,
     tokens: HashMap<(Component, Scope), Token>,
     last_login: Option<Instant>,
-    rejected: bool,
+    /// Why logging in again is pointless.
+    rejected: Option<ApiError>,
 }
 
 pub struct Client {
     endpoints: Endpoints,
     username: String,
-    password: String,
+    secrets: Secrets,
     state: Mutex<State>,
 }
 
@@ -222,11 +225,11 @@ struct TokenAnswer {
 }
 
 impl Client {
-    pub fn new(endpoints: Endpoints, username: String, password: String) -> Self {
+    pub fn new(endpoints: Endpoints, username: String, secrets: Secrets) -> Self {
         Self {
             endpoints,
             username,
-            password,
+            secrets,
             state: Mutex::default(),
         }
     }
@@ -595,8 +598,8 @@ impl Client {
     }
 
     async fn log_in(&self, state: &mut State) -> Result<()> {
-        if state.rejected {
-            return Err(ApiError::BadCredentials);
+        if let Some(error) = state.rejected.as_ref().and_then(ApiError::final_copy) {
+            return Err(error);
         }
         if state
             .last_login
@@ -606,14 +609,14 @@ impl Client {
         }
         state.last_login = Some(Instant::now());
         info!("logging in to mail.com");
-        match login::log_in(&self.endpoints, &self.username, &self.password).await {
+        match login::log_in(&self.endpoints, &self.username, &self.secrets).await {
             Ok(session) => {
                 state.session = Some(session);
                 Ok(())
             }
             Err(e) => {
-                // Repeating a rejected password could lock the account.
-                state.rejected = matches!(e, ApiError::BadCredentials);
+                // Repeating a rejected password or code could lock the account.
+                state.rejected = e.final_copy();
                 Err(e)
             }
         }

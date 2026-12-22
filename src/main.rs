@@ -4,11 +4,12 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
-use mailcom_bridge::api::{Client, Endpoints};
+use mailcom_bridge::api::{ApiError, Client, Endpoints};
 use mailcom_bridge::bridge::Bridge;
-use mailcom_bridge::credentials::{self, AuthFile};
+use mailcom_bridge::credentials::{self, AuthFile, Secrets};
 use mailcom_bridge::store::{self, Store};
 use mailcom_bridge::sync::Options;
+use mailcom_bridge::two_factor::SetupKey;
 use mailcom_bridge::{imap, probe, smtp};
 use tokio::net::TcpListener;
 use tokio::signal::unix::{SignalKind, signal};
@@ -131,9 +132,26 @@ async fn auth(address: String, password_stdin: bool, replace: bool) -> Result<()
         bail!("the password is empty");
     }
 
-    let client = Client::new(Endpoints::default(), address.clone(), password.clone());
-    let folders = client.folders().await.context("nothing was saved")?;
-    let (file, bridge_password) = AuthFile::create(&address, &password)?;
+    let mut secrets = Secrets::from(password.as_str());
+    let log_in = async |secrets: &Secrets| {
+        let client = Client::new(Endpoints::default(), address.clone(), secrets.clone());
+        client.folders().await
+    };
+    let mut result = log_in(&secrets).await;
+    if matches!(result, Err(ApiError::CodeNeeded)) {
+        println!(
+            "
+This account uses two-factor authentication. The bridge has to log in by itself, so
+it needs the setup key that your authenticator app got from mail.com: the text that
+\"Copy code\" under the QR code gives you. It is stored encrypted, like the password.
+"
+        );
+        let key = rpassword::prompt_password("Setup key: ")?;
+        secrets.setup_key = Some(SetupKey::parse(&key).context("nothing was saved")?);
+        result = log_in(&secrets).await;
+    }
+    let folders = result.context("nothing was saved")?;
+    let (file, bridge_password) = AuthFile::create(&address, &secrets)?;
     file.save(&path)?;
 
     probe::show_folders(&folders);
@@ -188,9 +206,9 @@ fn unlocked_client() -> Result<(Client, String)> {
         Ok(password) => password,
         Err(_) => rpassword::prompt_password("Bridge password: ")?,
     };
-    let Some(password) = file.unlock(&bridge_password) else {
+    let Some(secrets) = file.unlock(&bridge_password) else {
         bail!("wrong bridge password");
     };
-    let client = Client::new(Endpoints::default(), file.username.clone(), password);
+    let client = Client::new(Endpoints::default(), file.username.clone(), secrets);
     Ok((client, file.username))
 }

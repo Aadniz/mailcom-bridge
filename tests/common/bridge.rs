@@ -70,7 +70,7 @@ pub async fn run_servers(
     endpoints: Endpoints,
     options: Options,
 ) -> (SocketAddr, SocketAddr, String) {
-    let (auth, password) = AuthFile::create(USER, PASSWORD).unwrap();
+    let (auth, password) = AuthFile::create(USER, &PASSWORD.into()).unwrap();
     let store = Store::open(&dir.0).unwrap();
     let bridge = Arc::new(Bridge::new(auth, store, endpoints, options));
     let imap_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

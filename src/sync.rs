@@ -78,7 +78,7 @@ pub(crate) enum SyncError {
 impl SyncError {
     /// Trying again cannot help until the user does something.
     fn is_final(&self) -> bool {
-        matches!(self, Self::Api(ApiError::BadCredentials))
+        matches!(self, Self::Api(e) if e.final_copy().is_some())
     }
 
     /// The problem is with one mail rather than with the connection.
@@ -115,7 +115,7 @@ pub struct Syncer {
 }
 
 impl Syncer {
-    /// Runs until the password is rejected.
+    /// Runs until the password or the two-factor code is rejected.
     pub async fn run(&self) {
         tokio::join!(self.scan_loop(), self.download_loop());
         error!("syncing has stopped; run `mailcom-bridge auth --replace` and restart");

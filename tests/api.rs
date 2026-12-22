@@ -4,9 +4,11 @@ use std::time::Duration;
 
 use axum::http::StatusCode;
 use axum::response::Html;
-use common::{Shared, USER, client, mail, start};
-use mailcom_bridge::api::{ApiError, Client};
+use common::{PASSWORD, Shared, USER, client, mail, setup_key, start};
+use mailcom_bridge::api::{ApiError, Client, Endpoints};
+use mailcom_bridge::credentials::{AuthFile, Secrets};
 use mailcom_bridge::probe;
+use mailcom_bridge::two_factor::SetupKey;
 use serde_json::json;
 
 /// Logins and tokens so far. Locks once; two locks in one expression would hang.
@@ -176,6 +178,75 @@ async fn does_not_resend_the_password_on_a_307() {
         Err(ApiError::LoginBlocked(_))
     ));
     assert_eq!(state.lock().unwrap().logins, 1);
+}
+
+const SECRET: &str = "GEZDGNBVGY3TQOJQ";
+
+/// A server that asks for codes, and a client that makes them from `secret`.
+async fn two_factor(secret: &str) -> (Shared, Endpoints, Client) {
+    let (state, ep) = start().await;
+    state.lock().unwrap().two_factor = Some(setup_key(SECRET));
+    let secrets = Secrets {
+        password: PASSWORD.into(),
+        setup_key: Some(SetupKey::parse(&setup_key(secret)).unwrap()),
+    };
+    // Take the way through the file, like the real program.
+    let (file, bridge_password) = AuthFile::create(USER, &secrets).unwrap();
+    let secrets = file.unlock(&bridge_password).unwrap();
+    let c = Client::new(ep.clone(), USER.into(), secrets);
+    (state, ep, c)
+}
+
+#[tokio::test]
+async fn logs_in_with_a_two_factor_code() {
+    let (state, ep, c) = two_factor(SECRET).await;
+    c.folders().await.unwrap();
+    {
+        let s = state.lock().unwrap();
+        assert_eq!((s.logins, s.codes.len()), (1, 1));
+    }
+    // Right after that, the same code is still current, but was used already.
+    let secrets = Secrets {
+        password: PASSWORD.into(),
+        setup_key: Some(SetupKey::parse(&setup_key(SECRET)).unwrap()),
+    };
+    let again = Client::new(ep, USER.into(), secrets);
+    again.folders().await.unwrap();
+    assert_eq!(state.lock().unwrap().logins, 2);
+}
+
+#[tokio::test]
+async fn a_missing_setup_key_is_reported_and_stops_logins() {
+    let (state, ep, _) = two_factor(SECRET).await;
+    let c = client(ep);
+    for _ in 0..3 {
+        assert!(matches!(c.folders().await, Err(ApiError::CodeNeeded)));
+    }
+    let s = state.lock().unwrap();
+    assert_eq!((s.logins, s.codes.len()), (1, 0));
+}
+
+#[tokio::test]
+async fn a_wrong_setup_key_is_not_tried_forever() {
+    for (wrong_code, codes) in [(None, 2), (Some("/logout?ls=wd".to_string()), 1)] {
+        let (state, _, c) = two_factor("MFRGGZDFMZTWQ2LK").await;
+        state.lock().unwrap().wrong_code = wrong_code;
+        for _ in 0..3 {
+            assert!(matches!(c.folders().await, Err(ApiError::CodeRejected)));
+        }
+        let s = state.lock().unwrap();
+        assert_eq!((s.logins, s.codes.len()), (1, codes));
+        assert!(codes < 2 || s.codes[0] != s.codes[1], "no code twice");
+    }
+}
+
+#[tokio::test]
+async fn codes_are_not_sent_to_other_hosts() {
+    let (state, _, c) = two_factor(SECRET).await;
+    let base = state.lock().unwrap().base.replace("127.0.0.1", "localhost");
+    state.lock().unwrap().code_action = Some(format!("{base}/login/totp"));
+    assert!(matches!(c.folders().await, Err(ApiError::ForbiddenHost(_))));
+    assert!(state.lock().unwrap().codes.is_empty());
 }
 
 #[tokio::test]
