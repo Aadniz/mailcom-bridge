@@ -13,6 +13,16 @@ Similar to [Hydroxide](https://github.com/emersion/hydroxide) (protonmail bridge
 
 ## Setting up
 
+### Clone/build
+
+```bash
+$ git clone git@github.com:Aadniz/mailcom-bridge.git
+$ cd mailcom-bridge
+$ cargo build --release
+```
+
+Then the executable is available at `target/release/mailcom-bridge`
+
 ### Generate the bridge password
 
 Run this command to generate the bridge password (it will ask for your real password):
@@ -45,3 +55,5 @@ $ systemctl --user enable --now mailcom-bridge.service
 Now that the key is generated, add your mail.com account to your mail client.
 
 Enter the mail address as the username, and the generated password as the password. Set security to "None".
+
+Set IMAP: 127.0.0.1:1144, and SMTP: 127.0.0.1:1026
